@@ -368,6 +368,30 @@ class AuthAndWriteFlowTests(unittest.TestCase):
         with Session(self.engine) as session:
             self.assertEqual(len(session.exec(select(User)).all()), 6)
 
+    def test_workbench_owner_can_open_vps_only_account_without_store_access(self):
+        self.settings.portal_mode = "workbench"
+        self.settings.auth_mode = "hybrid"
+        self._bind_vps("admin", 12564)
+        path = "/api/admin/users/vps"
+        body = {"vps_user_id": 14142, "display_name": "New employee"}
+
+        self.assertEqual(self._login("admin").status_code, 200)
+        self.assertEqual(self.client.post(path, json=body).status_code, 403)
+        self.assertEqual(self._vps_login(vps_id=12564).status_code, 200)
+        response = self.client.post(path, json=body)
+        self.assertEqual(response.status_code, 201, response.text)
+        username = response.json()["username"]
+        self.assertEqual(username, "vps-directory-14142")
+        self.assertEqual(self.client.post(path, json=body).status_code, 409)
+        preview = self.client.get(f"/api/admin/users/{username}/effective-permissions").json()
+        self.assertEqual(preview["scope"]["mode"], "none")
+        self.assertEqual(preview["scope"]["store_ids"], [])
+
+        self.assertEqual(self._vps_login(vps_id=14142).status_code, 200)
+        self.assertEqual(self.client.get("/api/auth/me").json()["role"], "viewer")
+        self.assertEqual(self.client.get("/api/my-stores").json(), [])
+        self.assertEqual(self.client.post(path, json=body).status_code, 403)
+
     def test_admin_can_bind_and_unbind_vps_identity_but_cannot_duplicate_it(self):
         self.assertEqual(self._login("admin").status_code, 200)
         target = "/api/admin/users/sales"
