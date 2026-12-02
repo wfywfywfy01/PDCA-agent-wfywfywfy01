@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import asyncio
+import secrets
 import traceback
 import httpx
 from urllib.parse import urlsplit
@@ -19,7 +20,7 @@ from sqlmodel import Session, select
 from app.audit import log_action
 from app.auth.deps import require_role
 from app.auth.models import ROLE_LEVELS, User
-from app.auth.security import request_access_token
+from app.auth.security import decode_token, request_access_token
 from app.auth.vps_password import MAX_VPS_USER_ID
 from app.config import get_settings
 from app.database import check_db_connection, get_db_mode, get_session
@@ -230,6 +231,11 @@ class ResetPasswordBody(BaseModel):
     new_password: str
 
 
+class VpsUserCreateBody(BaseModel):
+    vps_user_id: int = Field(strict=True, ge=1, le=MAX_VPS_USER_ID)
+    display_name: str = Field(min_length=1, max_length=100)
+
+
 _ROLE_SCOPE_DEFAULTS = {"viewer": "none", "dealer": "self", "sales": "self", "manager": "team", "admin": "all"}
 
 
@@ -350,6 +356,50 @@ async def effective_permissions(
         "modules": modules,
         "warnings": warnings,
     }
+
+
+@router.post("/users/vps", status_code=201)
+async def provision_vps_user(
+    body: VpsUserCreateBody,
+    request: Request,
+    current_user: Annotated[User, Depends(require_role("admin"))],
+    session: Annotated[Session, Depends(get_session)],
+):
+    token = request_access_token(request)
+    if (
+        current_user.vps_user_id not in {12564, 13365}
+        or not token
+        or (decode_token(token) or {}).get("auth_provider") != "vps"
+    ):
+        raise HTTPException(status_code=403, detail="请使用有开户权限的管理员 VPS 账号登录")
+
+    display_name = body.display_name.strip()
+    if not display_name:
+        raise HTTPException(status_code=422, detail="请输入 VPS 员工姓名")
+    if session.exec(select(User.id).where(User.vps_user_id == body.vps_user_id)).first() is not None:
+        raise HTTPException(status_code=409, detail="此 VPS 用户已有业务账号，请编辑现有账号")
+
+    from app.auth.security import hash_password
+
+    username = f"vps-directory-{body.vps_user_id}"
+    user = User(
+        username=username,
+        display_name=display_name,
+        vps_user_id=body.vps_user_id,
+        hashed_password=hash_password(secrets.token_urlsafe(32)),
+        role="viewer",
+        data_scope="none",
+        is_active=True,
+        must_change_password=False,
+    )
+    session.add(user)
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(status_code=409, detail="VPS 用户或业务账号已存在，请刷新后核对") from None
+    log_action(current_user.username, "provision_vps_user", resource=username)
+    return {"ok": True, "username": username}
 
 
 @router.post("/users", status_code=201)
